@@ -1,8 +1,9 @@
 /* Full-screen "follow along while you thread it" mode. */
 
-import { $, nailTable, clamp } from './util.js';
+import { $, $$, nailTable, clamp } from './util.js';
 
 const STORE_KEY = 'stringart.guide.position';
+const CAN_SPEAK = 'speechSynthesis' in window;
 const MAP = 460;
 
 export class BuildGuide {
@@ -11,6 +12,8 @@ export class BuildGuide {
     this.steps = [];
     this.i = 0;
     this.timer = 0;
+    this.lock = null;     // screen wake lock, held while auto-advance runs
+    this.waking = false;  // a lock request is in flight
     this.trail = document.createElement('canvas');
     this.trail.width = this.trail.height = MAP;
     this._wire();
@@ -23,7 +26,23 @@ export class BuildGuide {
     $('#btnGuideClose').addEventListener('click', () => this.close());
     $('#guideSlider').addEventListener('input', (e) => this.go(+e.target.value));
     $('#guideTrail').addEventListener('change', () => this.draw());
-    $('#guideAuto').addEventListener('change', (e) => this._auto(e.target.checked));
+    $('#guideAuto').addEventListener('change', (e) => {
+      this._auto(e.target.checked);
+      // say where it starts; on iOS this tap is also what lets the timed moves speak
+      if (e.target.checked) this._speak();
+    });
+    $('#guideSpeak').addEventListener('change', () => this._speak());
+    $('#guideSpeed').addEventListener('input', () => this._paintSpeed());
+    $('#guideSpeed').addEventListener('change', () => {
+      if ($('#guideAuto').checked) this._auto(true);   // restart at the new pace
+    });
+    if (!CAN_SPEAK) {
+      for (const box of [$('#guideSpeak'), $('#guideThread')]) {
+        box.disabled = true;
+        box.parentElement.title = 'This browser has no speech support';
+      }
+    }
+    this._paintSpeed();   // a reload can restore the slider's last value
     $('#guideJump').addEventListener('click', () => {
       const v = prompt(`Jump to step (1 – ${this.steps.length}):`, String(this.i + 1));
       if (v !== null && !isNaN(+v)) this.go(clamp(Math.round(+v) - 1, 0, this.steps.length - 1));
@@ -31,8 +50,20 @@ export class BuildGuide {
     $('#guideModal').addEventListener('click', (e) => {
       if (e.target.id === 'guideModal') this.close();
     });
+    // a box clicked or tapped lets go of focus, so Space goes back to meaning "next";
+    // one reached with Tab keeps it, and Space toggles it as usual
+    $$('#guideModal input[type=checkbox]').forEach((box) =>
+      box.addEventListener('click', (e) => { if (e.detail) box.blur(); }));
+    // a hidden page loses its wake lock; take it back if auto-advance is still running
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && this.timer) this._wake(true);
+    });
     this._keys = (e) => {
       if ($('#guideModal').classList.contains('hidden')) return;
+      // a focused speed slider keeps its own arrow keys
+      if (e.target.id === 'guideSpeed' && e.key.startsWith('Arrow')) return;
+      // only a box reached with Tab still has focus here; let Space toggle it
+      if (e.key === ' ' && e.target.type === 'checkbox') return;
       if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'Enter') { e.preventDefault(); this.go(this.i + 1); }
       else if (e.key === 'ArrowLeft') { e.preventDefault(); this.go(this.i - 1); }
       else if (e.key === 'Escape') this.close();
@@ -62,6 +93,8 @@ export class BuildGuide {
     slider.max = String(this.steps.length - 1);
 
     $('#guideTot').textContent = String(this.steps.length);
+    // thread announcements only mean something when there is more than one thread
+    $('#guideThread').parentElement.classList.toggle('hidden', result.layers.length < 2);
     $('#guideSub').textContent =
       `${result.opts.nails} nails · ${result.layers.length} thread${result.layers.length > 1 ? 's' : ''} · ` +
       `use ← → or space to move`;
@@ -75,17 +108,22 @@ export class BuildGuide {
   close() {
     this._auto(false);
     $('#guideAuto').checked = false;
+    if (CAN_SPEAK) speechSynthesis.cancel();
     $('#guideModal').classList.add('hidden');
   }
 
   /* ── position ─────────────────────────────────────────────── */
   go(i, silent = false) {
     if (!this.steps.length) return;
+    const from = this.i;
     this.i = clamp(i, 0, this.steps.length - 1);
     $('#guideSlider').value = String(this.i);
     if (!silent) this._save();
     this.paintText();
     this.draw();
+    if (!silent) this._speak(this.i < from);
+    // any move, by hand or by the timer, starts a full auto-advance wait again
+    if (this.timer) this._auto(true);
   }
 
   paintText() {
@@ -190,12 +228,48 @@ export class BuildGuide {
 
   /* ── extras ───────────────────────────────────────────────── */
   _auto(on) {
-    clearInterval(this.timer);
-    if (!on) return;
-    this.timer = setInterval(() => {
+    clearTimeout(this.timer);
+    this.timer = 0;
+    if (!on) { this._wake(false); return; }
+    this.timer = setTimeout(() => {
       if (this.i >= this.steps.length - 1) { this._auto(false); $('#guideAuto').checked = false; return; }
-      this.go(this.i + 1);
-    }, 900);
+      this.go(this.i + 1);   // which schedules the next step
+    }, +$('#guideSpeed').value * 1000);
+    this._wake(true);
+  }
+
+  /** Keep a phone's screen on while auto-advance runs hands-free. */
+  async _wake(on) {
+    if (!on) { this.lock?.release(); this.lock = null; return; }
+    if (this.waking || (this.lock && !this.lock.released) || !('wakeLock' in navigator)) return;
+    this.waking = true;
+    try {
+      const lock = await navigator.wakeLock.request('screen');
+      if (this.timer) this.lock = lock;
+      else lock.release();   // auto-advance stopped while we waited
+    } catch { /* refused (battery saver, hidden page…) — the screen may sleep as before */ }
+    this.waking = false;
+  }
+
+  /** Say the nail to go around next, if the user asked for it. */
+  _speak(back = false) {
+    if (!CAN_SPEAK) return;
+    speechSynthesis.cancel();   // drop a stale number, or stop one just switched off
+    if ($('#guideSpeak').checked) {
+      const s = this.steps[this.i];
+      let say = String(s.to);
+      // a new thread means picking up the next spool, so say so before the nail
+      if (s.tieOn && $('#guideThread').checked && this.result.layers.length > 1) {
+        say = `Thread ${s.layer + 1}, ${say}`;
+      }
+      // "Back" makes an accidental step backwards obvious without looking up
+      if (back) say = `Back ${say}`;
+      speechSynthesis.speak(new SpeechSynthesisUtterance(say));
+    }
+  }
+
+  _paintSpeed() {
+    $('#guideSpeedOut').textContent = `${(+$('#guideSpeed').value).toFixed(1)} s`;
   }
 
   _save() {
